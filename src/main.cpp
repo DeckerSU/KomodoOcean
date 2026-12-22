@@ -41,6 +41,7 @@
 #include "notarisationdb.h"
 #include "net.h"
 #include "pow.h"
+#include "prevoutcache.h"
 #include "script/interpreter.h"
 #include "txdb.h"
 #include "txmempool.h"
@@ -2990,10 +2991,34 @@ static bool ApplyTxInUndo(const CTxInUndo& undo, CCoinsViewCache& view, const CO
 }
 
 
-void ConnectNotarisations(const CBlock &block, int height)
+// Access and lifetime are serialized by cs_main. Other callers of the
+// notary checks (including early validation) keep their original lookups.
+static std::unique_ptr<PrevoutScriptCache> prevoutCache;
+
+static PrevoutScriptCache* BlockPrevoutCache()
+{
+    AssertLockHeld(cs_main);
+    if (!chainName.isKMD() || !fTxIndex || fPruneMode ||
+        !(fImporting || fReindex || IsInitialBlockDownload())) {
+        prevoutCache.reset();
+        return nullptr;
+    }
+    if (!prevoutCache) {
+        const int64_t count = GetArg("-prevoutcache", 1024);
+        const int64_t mib = GetArg("-prevoutcachemb", 32);
+        if (count <= 0 || mib <= 0 || uint64_t(count) > SIZE_MAX || uint64_t(mib) > (SIZE_MAX >> 20))
+            return nullptr;
+        const bool verify = GetBoolArg("-prevoutcacheverify", false);
+        prevoutCache.reset(new PrevoutScriptCache(count, size_t(mib) << 20, verify));
+        LogPrintf("PrevoutCache enabled: %d transactions, %d MiB, verify=%d\n", count, mib, verify);
+    }
+    return prevoutCache.get();
+}
+
+void ConnectNotarisations(const CBlock &block, int height, PrevoutScriptCache* prevouts)
 {
     // Record Notarisations
-    NotarisationsInBlock notarisations = ScanBlockNotarisations(block, height);
+    NotarisationsInBlock notarisations = ScanBlockNotarisations(block, height, prevouts);
     if (notarisations.size() > 0) {
         CDBBatch batch = CDBBatch(*pnotarisations);
         batch.Write(block.GetHash(), notarisations);
@@ -3790,7 +3815,8 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
         setDirtyBlockIndex.insert(pindex);
     }
 
-    ConnectNotarisations(block, pindex->nHeight); // MoMoM notarisation DB.
+    auto* prevouts = BlockPrevoutCache();
+    ConnectNotarisations(block, pindex->nHeight, prevouts); // MoMoM notarisation DB.
 
     if (fTxIndex)
         if (!pblocktree->WriteTxIndex(vPos))
@@ -3846,7 +3872,9 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
     LogPrint("bench", "    - Callbacks: %.2fms [%.2fs]\n", 0.001 * (nTime4 - nTime3), nTimeCallbacks * 0.000001);
 
     //FlushStateToDisk();
-    komodo_connectblock(false,pindex,*(CBlock *)&block);  // dPoW state update.
+    komodo_connectblock(false, pindex, *(CBlock *)&block, prevouts);  // dPoW state update.
+    if (prevouts && pindex->nHeight % 10000 == 0)
+        prevouts->LogStats(pindex->nHeight);
     if ( ASSETCHAINS_NOTARY_PAY[0] != 0 )
     {
       // Update the notary pay with the latest payment.
@@ -4102,6 +4130,7 @@ bool static DisconnectTip(CValidationState &state, bool fBare = false) {
         CCoinsViewCache view(pcoinsTip);
         if (!DisconnectBlock(block, state, pindexDelete, view))
             return error("DisconnectTip(): DisconnectBlock %s failed", pindexDelete->GetBlockHash().ToString());
+        prevoutCache.reset();
         assert(view.Flush());
         DisconnectNotarisations(block);
     }
@@ -6671,6 +6700,7 @@ bool RewindBlockIndex(const CChainParams& params)
 void UnloadBlockIndex()
 {
     LOCK(cs_main);
+    prevoutCache.reset();
     setBlockIndexCandidates.clear();
     chainActive.SetTip(NULL);
     pindexBestInvalid = NULL;

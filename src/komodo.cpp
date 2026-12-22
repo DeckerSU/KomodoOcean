@@ -18,6 +18,7 @@
 #include "komodo_utils.h"
 #include "komodo_notary.h"
 #include "komodo_bitcoind.h"
+#include "prevoutcache.h"
 #include "mem_read.h"
 #include "notaries_staked.h"
 
@@ -662,7 +663,8 @@ static int32_t hwmheight;
 void adjust_hwmheight(int32_t newHeight) { hwmheight = newHeight; }
 void clear_fp_stateupdate() { fp = nullptr; } // tests should clear fp, before new call(s) to komodo_stateupdate if datadir is changed
 
-int32_t komodo_connectblock(bool fJustCheck, CBlockIndex *pindex,CBlock& block)
+int32_t komodo_connectblock(bool fJustCheck, CBlockIndex *pindex, CBlock& block,
+                            PrevoutScriptCache* prevouts)
 {
     int32_t staked_era; static int32_t lastStakedEra;
     std::vector<int32_t> notarisations;
@@ -734,11 +736,24 @@ int32_t komodo_connectblock(bool fJustCheck, CBlockIndex *pindex,CBlock& block)
             voutmask = specialtx = notarizedheight = isratification = notarized = 0;
             signedmask = (height < 91400) ? 1 : 0;
             numvins = block.vtx[i].vin.size();
+            CScript prevScript;
             for (j=0; j<numvins; j++)
             {
                 if ( i == 0 && j == 0 )
                     continue;
-                if ( (scriptlen= gettxout_scriptPubKey(scriptPubKey,sizeof(scriptPubKey),block.vtx[i].vin[j].prevout.hash,block.vtx[i].vin[j].prevout.n)) > 0 )
+                const auto& out = block.vtx[i].vin[j].prevout;
+                if (prevouts) {
+                    if (!prevouts->GetScript(out, prevScript, [](const uint256& hash, CTransaction& tx, uint256& blockHash) {
+                        return GetTransaction(hash, tx, blockHash, false);
+                    }))
+                        continue;
+                    // Preserve gettxout_scriptPubKey's truncation before komodo_notarycmp.
+                    scriptlen = std::min<size_t>(prevScript.size(), sizeof(scriptPubKey));
+                    std::copy_n(prevScript.begin(), scriptlen, scriptPubKey);
+                } else {
+                    scriptlen = gettxout_scriptPubKey(scriptPubKey, sizeof(scriptPubKey), out.hash, out.n);
+                }
+                if (scriptlen > 0)
                 {
                     if ( (k= komodo_notarycmp(scriptPubKey,scriptlen,pubkeys,numnotaries,rmd160)) >= 0 )
                         signedmask |= (1LL << k);

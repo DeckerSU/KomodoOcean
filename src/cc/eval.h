@@ -66,6 +66,7 @@ typedef uint8_t EvalCode;
 
 class AppVM;
 class NotarisationData;
+class PrevoutScriptCache;
 
 
 class Eval
@@ -107,7 +108,8 @@ public:
     virtual bool GetBlock(uint256 hash, CBlockIndex& blockIdx) const;
     virtual int32_t GetNotaries(uint8_t pubkeys[64][33], int32_t height, uint32_t timestamp) const;
     virtual bool GetNotarisationData(uint256 notarisationHash, NotarisationData &data) const;
-    virtual bool CheckNotaryInputs(const CTransaction &tx, uint32_t height, uint32_t timestamp) const;
+    virtual bool CheckNotaryInputs(const CTransaction &tx, uint32_t height, uint32_t timestamp,
+                                   PrevoutScriptCache* prevouts = nullptr) const;
     virtual uint32_t GetAssetchainsCC() const;
     virtual std::string GetAssetchainsSymbol() const;
 };

@@ -179,6 +179,7 @@ BITCOIN_CORE_H = \
   paymentdisclosuredb.h \
   policy/fees.h \
   pow.h \
+  prevoutcache.h \
   prevector.h \
   primitives/block.h \
   primitives/transaction.h \

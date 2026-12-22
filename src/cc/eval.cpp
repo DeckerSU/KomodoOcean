@@ -170,7 +170,8 @@ int32_t Eval::GetNotaries(uint8_t pubkeys[64][33], int32_t height, uint32_t time
 }
 
 
-bool Eval::CheckNotaryInputs(const CTransaction &tx, uint32_t height, uint32_t timestamp) const
+bool Eval::CheckNotaryInputs(const CTransaction &tx, uint32_t height, uint32_t timestamp,
+                             PrevoutScriptCache* prevouts) const
 {
     if (tx.vin.size() < 11) return false;
 
@@ -178,7 +179,7 @@ bool Eval::CheckNotaryInputs(const CTransaction &tx, uint32_t height, uint32_t t
     auth.requiredSigs = 11;
     auth.size = GetNotaries(auth.notaries, height, timestamp);
 
-    return CrossChain::CheckTxAuthority(tx, auth);
+    return CrossChain::CheckTxAuthority(tx, auth, prevouts);
 }
 
 
