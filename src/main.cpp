@@ -3984,10 +3984,41 @@ void PruneAndFlush() {
     FlushStateToDisk(state, FLUSH_STATE_NONE);
 }
 
+// Record the resulting tip on both connect and disconnect. Before Sapling
+// activation the header field need not match the actual chainstate anchor.
+static void LogShieldedRoots(const CBlockIndex& tip)
+{
+    AssertLockHeld(cs_main);
+    static boost::filesystem::ofstream out;
+    if (!out)
+        return; // A previous I/O error was already reported.
+
+    if (!out.is_open()) {
+        const auto path = GetDataDir() / "shielded-roots.csv";
+        out.open(path, std::ios::app | std::ios::ate);
+        if (!out) {
+            LogPrintf("Cannot open %s for shielded root logging\n", path.string());
+            return;
+        }
+        LogPrintf("Logging shielded roots to %s\n", path.string());
+        if (out.tellp() == 0)
+            out << "height,block_time,block_hash,prev_hash,sprout_root,sapling_root\n";
+    }
+
+    out << tip.nHeight << ',' << tip.GetBlockTime() << ',' << tip.GetBlockHash().GetHex() << ','
+        << (tip.pprev ? tip.pprev->GetBlockHash() : uint256()).GetHex() << ','
+        << pcoinsTip->GetBestAnchor(SPROUT).GetHex() << ','
+        << pcoinsTip->GetBestAnchor(SAPLING).GetHex() << std::endl;
+    if (!out)
+        LogPrintf("Failed to write shielded-roots.csv at height %d, disabling root logging\n", tip.nHeight);
+}
+
 /** Update chainActive and related internal data structures. */
 void static UpdateTip(CBlockIndex *pindexNew) {
     const CChainParams& chainParams = Params();
     chainActive.SetTip(pindexNew);
+    if (KOMODO_NSPV_FULLNODE && GetBoolArg("-logshieldedroots", false))
+        LogShieldedRoots(*pindexNew);
 
     // New best block
     nTimeBestReceived = GetTime();
