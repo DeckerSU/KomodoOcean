@@ -29,6 +29,7 @@
 class CBlockHeader;
 class CBlockIndex;
 class CChainParams;
+class MinerPubkeyCache;
 class uint256;
 class arith_uint256;
 
@@ -60,7 +61,8 @@ bool CheckEquihashSolution(const CBlockHeader *pblock, const CChainParams&);
 bool isSecondBlockAllowed(int32_t notaryid, uint32_t blocktime, uint32_t threshold, uint32_t delta, const std::vector<int32_t> &vPriorityList);
 
 /** Check whether a block hash satisfies the proof-of-work requirement specified by nBits */
-bool CheckProofOfWork(const CBlockHeader &blkHeader, uint8_t *pubkey33, int32_t height, const Consensus::Params& params);
+bool CheckProofOfWork(const CBlockHeader &blkHeader, uint8_t *pubkey33, int32_t height,
+                      const Consensus::Params& params, MinerPubkeyCache* minerKeys = nullptr);
 arith_uint256 GetBlockProof(const CBlockIndex& block);
 
 /** Return the time it would take to redo the work difference between from and to, assuming the current hashrate corresponds to the difficulty at tip, in seconds. */

@@ -13,6 +13,7 @@
  *                                                                            *
  ******************************************************************************/
 #include "komodo_bitcoind.h"
+#include "minerpubkeycache.h"
 #include "komodo_globals.h"
 #include "komodo.h" // komodo_voutupdate()
 #include "komodo_utils.h" // OS_milliseconds
@@ -914,7 +915,78 @@ void komodo_index2pubkey33(uint8_t *pubkey33,CBlockIndex *pindex,int32_t height)
     }
 }
 
-int32_t komodo_eligiblenotary(uint8_t pubkeys[66][33],int32_t *mids,uint32_t blocktimes[66],int32_t *nonzpkeysp,int32_t height)
+void MinerPubkeyCache::Clear()
+{
+    entries.fill(Entry{});
+    used = 0;
+}
+
+void MinerPubkeyCache::LogStats(int height) const
+{
+    const double rate = hits + misses ? 100.0 * hits / (hits + misses) : 0.0;
+    LogPrintf("MinerPubkeyCache height=%d hits=%u misses=%u entries=%u replacements=%u "
+              "bypasses=%u readerrors=%u mismatches=%u hitrate=%.2f%%\n",
+              height, hits, misses, used, replacements, bypasses, readErrors, mismatches, rate);
+}
+
+bool MinerPubkeyCache::Get(CBlockIndex* index, CBlock& scratch, uint8_t* pubkey)
+{
+    AssertLockHeld(cs_main);
+    const int height = index->nHeight;
+    const uint256 hash = index->GetBlockHash();
+    Entry& entry = entries[height % entries.size()];
+    const bool hit = entry.height == height && entry.hash == hash && (index->nStatus & BLOCK_HAVE_DATA);
+    if (hit) {
+        ++hits;
+        if (!verify) {
+            std::copy(entry.key.begin(), entry.key.end(), pubkey);
+            return true;
+        }
+    } else {
+        ++misses;
+    }
+
+    // On a verification hit the disk result is authoritative, including a
+    // failed read or the exact bytes produced for a non-P2PK first output.
+    const bool loaded = komodo_blockload(scratch, index) == 0 && !scratch.vtx.empty();
+    const bool extracted = loaded && komodo_block2pubkey33(pubkey, &scratch);
+    const bool wrongBlock = loaded && scratch.GetHash() != hash;
+    if (!loaded)
+        ++readErrors;
+    else if (!extracted || wrongBlock)
+        ++bypasses;
+
+    if (wrongBlock || (hit && (!extracted || !std::equal(entry.key.begin(), entry.key.end(), pubkey)))) {
+        ++mismatches;
+        LogPrintf("MinerPubkeyCache mismatch height=%d hash=%s loaded=%d extracted=%d wrongblock=%d "
+                  "cached=%s original=%s, clearing cache\n",
+                  height, hash.GetHex(), loaded, extracted, wrongBlock,
+                  hit ? HexStr(entry.key) : "-", loaded ? HexStr(pubkey, pubkey + 33) : "-");
+        Clear();
+    } else if (!hit && extracted) {
+        if (entry.height == -1)
+            ++used;
+        else
+            ++replacements;
+        entry.height = height;
+        entry.hash = hash;
+        std::copy_n(pubkey, entry.key.size(), entry.key.begin());
+    }
+    return loaded;
+}
+
+static bool GetMinerPubkey(CBlockIndex* index, CBlock& block, uint8_t* pubkey, MinerPubkeyCache* cache)
+{
+    if (cache)
+        return cache->Get(index, block, pubkey);
+    if (komodo_blockload(block, index) != 0)
+        return false;
+    komodo_block2pubkey33(pubkey, &block);
+    return true;
+}
+
+int32_t komodo_eligiblenotary(uint8_t pubkeys[66][33], int32_t *mids, uint32_t blocktimes[66],
+                              int32_t *nonzpkeysp, int32_t height, MinerPubkeyCache* minerKeys)
 {
     // after the season HF block ALL new notaries instantly become elegible. 
     int32_t i,j,n,duplicate; CBlock block; CBlockIndex *pindex; uint8_t notarypubs33[64][33];
@@ -925,9 +997,9 @@ int32_t komodo_eligiblenotary(uint8_t pubkeys[66][33],int32_t *mids,uint32_t blo
         if ( (pindex= komodo_chainactive(height-i)) != 0 )
         {
             blocktimes[i] = pindex->nTime;
-            if ( komodo_blockload(block,pindex) == 0 )
+            if (GetMinerPubkey(pindex, block, pubkeys[i], minerKeys))
             {
-                komodo_block2pubkey33(pubkeys[i],&block);
+                // Match against the season of the candidate height on every call.
                 for (j=0; j<n; j++)
                 {
                     if ( memcmp(notarypubs33[j],pubkeys[i],33) == 0 )

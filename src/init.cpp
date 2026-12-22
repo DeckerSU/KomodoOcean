@@ -405,6 +405,8 @@ std::string HelpMessage(HelpMessageMode mode)
     strUsage += HelpMessageOpt("-prevoutcache=<n>", _("Cache output scripts for up to <n> transactions during KMD sync, import and reindex with txindex (default: 1024, 0 disables)"));
     strUsage += HelpMessageOpt("-prevoutcachemb=<n>", _("Estimated memory limit for the prevout script cache in MiB (default: 32, 0 disables)"));
     strUsage += HelpMessageOpt("-prevoutcacheverify", _("Compare cached scripts with the original lookup and use the original result (default: 0)"));
+    strUsage += HelpMessageOpt("-minerpubkeycache", _("Cache miner public keys for KMD block validation during sync, import and reindex (default: 1)"));
+    strUsage += HelpMessageOpt("-minerpubkeycacheverify", _("Check cached miner keys against disk and use the disk result (default: 0)"));
     strUsage += HelpMessageOpt("-loadblock=<file>", _("Imports blocks from external blk000??.dat file") + " " + _("on startup"));
     strUsage += HelpMessageOpt("-maxorphantx=<n>", strprintf(_("Keep at most <n> unconnectable transactions in memory (default: %u)"), DEFAULT_MAX_ORPHAN_TRANSACTIONS));
     strUsage += HelpMessageOpt("-mempooltxinputlimit=<n>", _("[DEPRECATED FROM OVERWINTER] Set the maximum number of transparent inputs in a transaction that the mempool will accept (default: 0 = no limit applied)"));

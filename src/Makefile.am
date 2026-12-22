@@ -170,6 +170,7 @@ BITCOIN_CORE_H = \
   merkleblock.h \
   metrics.h \
   miner.h \
+  minerpubkeycache.h \
   mruset.h \
   net.h \
   netbase.h \

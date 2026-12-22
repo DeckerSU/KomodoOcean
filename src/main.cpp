@@ -38,6 +38,7 @@
 #include "init.h"
 #include "merkleblock.h"
 #include "metrics.h"
+#include "minerpubkeycache.h"
 #include "notarisationdb.h"
 #include "net.h"
 #include "pow.h"
@@ -2454,6 +2455,10 @@ CAmount GetBlockSubsidy(int nHeight, const Consensus::Params& consensusParams)
     }
 }
 
+// Shared only by KMD block validation while cs_main is held. Neither mining
+// nor block index loading receives a pointer to this cache.
+static std::unique_ptr<MinerPubkeyCache> minerPubkeyCache;
+
 bool IsInitialBlockDownload()
 {
     const CChainParams& chainParams = Params();
@@ -2495,6 +2500,7 @@ bool IsInitialBlockDownload()
     if (!state)
     {
         LogPrintf("Leaving InitialBlockDownload (latching to false)\n");
+        minerPubkeyCache.reset();
         latchToFalse.store(true, std::memory_order_relaxed);
     }
     return state;
@@ -3013,6 +3019,24 @@ static PrevoutScriptCache* BlockPrevoutCache()
         LogPrintf("PrevoutCache enabled: %d transactions, %d MiB, verify=%d\n", count, mib, verify);
     }
     return prevoutCache.get();
+}
+
+static MinerPubkeyCache* BlockMinerPubkeys(int height)
+{
+    AssertLockHeld(cs_main);
+    if (!chainName.isKMD() || height <= 34000 || IsSunsettingActive(height, 0) ||
+        fPruneMode || KOMODO_NSPV_SUPERLITE || !(fImporting || fReindex || IsInitialBlockDownload())) {
+        minerPubkeyCache.reset();
+        return nullptr;
+    }
+    if (!minerPubkeyCache) {
+        if (!GetBoolArg("-minerpubkeycache", true))
+            return nullptr;
+        const bool verify = GetBoolArg("-minerpubkeycacheverify", false);
+        minerPubkeyCache.reset(new MinerPubkeyCache(verify));
+        LogPrintf("MinerPubkeyCache enabled: 128 slots, verify=%d\n", verify);
+    }
+    return minerPubkeyCache.get();
 }
 
 void ConnectNotarisations(const CBlock &block, int height, PrevoutScriptCache* prevouts)
@@ -4131,6 +4155,7 @@ bool static DisconnectTip(CValidationState &state, bool fBare = false) {
         if (!DisconnectBlock(block, state, pindexDelete, view))
             return error("DisconnectTip(): DisconnectBlock %s failed", pindexDelete->GetBlockHash().ToString());
         prevoutCache.reset();
+        minerPubkeyCache.reset();
         assert(view.Flush());
         DisconnectNotarisations(block);
     }
@@ -4342,6 +4367,8 @@ bool static ConnectTip(CValidationState &state, CBlockIndex *pindexNew, CBlock *
 
     // Update chainActive & related variables.
     UpdateTip(pindexNew);
+    if (minerPubkeyCache && pindexNew->nHeight % 10000 == 0)
+        minerPubkeyCache->LogStats(pindexNew->nHeight);
     if ( KOMODO_NSPV_FULLNODE )
     {
         // Tell wallet about transactions that went from mempool
@@ -5266,7 +5293,8 @@ bool CheckBlock(int32_t *futureblockp,int32_t height,CBlockIndex *pindex,const C
         //if ( !CheckEquihashSolution(&block, Params()) )
         //    return state.DoS(100, error("CheckBlock: Equihash solution invalid"),REJECT_INVALID, "invalid-solution");
         komodo_block2pubkey33(pubkey33,(CBlock *)&block);
-        if ( !CheckProofOfWork(block,pubkey33,height,Params().GetConsensus()) )
+        if ( !CheckProofOfWork(block, pubkey33, height, Params().GetConsensus(),
+                               pindex ? BlockMinerPubkeys(height) : nullptr) )
         {
             int32_t z; for (z=31; z>=0; z--)
                 LogPrintf("%02x",((uint8_t *)&hash)[z]);
@@ -6701,6 +6729,7 @@ void UnloadBlockIndex()
 {
     LOCK(cs_main);
     prevoutCache.reset();
+    minerPubkeyCache.reset();
     setBlockIndexCandidates.clear();
     chainActive.SetTip(NULL);
     pindexBestInvalid = NULL;
