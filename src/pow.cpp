@@ -25,6 +25,7 @@
 #include "chain.h"
 #include "chainparams.h"
 #include "crypto/equihash.h"
+#include "equihashcache.h"
 #include "primitives/block.h"
 #include "streams.h"
 #include "uint256.h"
@@ -599,6 +600,32 @@ bool CheckEquihashSolution(const CBlockHeader *pblock, const CChainParams& param
     return true;
 }
 
+static EquihashCache& GetEquihashCache()
+{
+    static const int64_t limit = GetArg("-equihashcache", 2048);
+    static EquihashCache cache(limit > 0 && uint64_t(limit) <= SIZE_MAX ? size_t(limit) : 0,
+                               GetBoolArg("-equihashcacheverify", false));
+    return cache;
+}
+
+void SetEquihashCacheActive(bool active)
+{
+    GetEquihashCache().SetActive(active);
+}
+
+bool CheckEquihashSolution3(const CBlockHeader* pblock, const CChainParams& params)
+{
+    // Only cache checks using the active KMD consensus parameters. Explicit
+    // parameter copies (e.g. benchmark_verify_equihash) always run the validator.
+    const auto validate = [&] { return CheckEquihashSolution(pblock, params); };
+    if (!chainName.isKMD() || &params != &Params() || params.NetworkIDString() != "main" ||
+        ASSETCHAINS_ALGO != ASSETCHAINS_EQUIHASH || ASSETCHAINS_NK[0] != 0 || ASSETCHAINS_NK[1] != 0 ||
+        params.EquihashN() != 200 || params.EquihashK() != 9)
+        return validate();
+
+    return GetEquihashCache().Check(*pblock, validate);
+}
+
 int32_t komodo_chosennotary(int32_t *notaryidp,int32_t height,uint8_t *pubkey33,uint32_t timestamp);
 int32_t komodo_is_special(uint8_t pubkeys[66][33],int32_t mids[66],uint32_t blocktimes[66],int32_t height,uint8_t pubkey33[33],uint32_t blocktime);
 int32_t komodo_currentheight();
@@ -607,7 +634,6 @@ bool komodo_checkopret(CBlock *pblock, CScript &merkleroot);
 CScript komodo_makeopret(CBlock *pblock, bool fNew);
 #define KOMODO_ELECTION_GAP 2000
 
-int32_t komodo_eligiblenotary(uint8_t pubkeys[66][33],int32_t *mids,uint32_t blocktimes[66],int32_t *nonzpkeysp,int32_t height);
 /* KOMODO_LOADINGBLOCKS moved from here to komodo_globals.cpp and made boolean */
 
 extern std::string NOTARY_PUBKEY;
@@ -632,7 +658,8 @@ bool isSecondBlockAllowed(int32_t notaryid, uint32_t blocktime, uint32_t thresho
     return false;
 }
 
-bool CheckProofOfWork(const CBlockHeader &blkHeader, uint8_t *pubkey33, int32_t height, const Consensus::Params& params)
+bool CheckProofOfWork(const CBlockHeader &blkHeader, uint8_t *pubkey33, int32_t height,
+                      const Consensus::Params& params, MinerPubkeyCache* minerKeys)
 {
     uint256 hash;
     bool fNegative,fOverflow; uint8_t origpubkey33[33]; int32_t i,nonzpkeys=0,nonz=0,special=0,special2=0,notaryid=-1,flag = 0, mids[66]; uint32_t tiptime,blocktimes[66];
@@ -662,7 +689,7 @@ bool CheckProofOfWork(const CBlockHeader &blkHeader, uint8_t *pubkey33, int32_t 
             //LogPrintf("ht.%d null pubkey checkproof return\n",height);
             return(true); // will come back via different path with pubkey set
         }
-        flag = komodo_eligiblenotary(pubkeys,mids,blocktimes,&nonzpkeys,height);
+        flag = komodo_eligiblenotary(pubkeys,mids,blocktimes,&nonzpkeys,height,minerKeys);
         special2 = komodo_is_special(pubkeys,mids,blocktimes,height,pubkey33,blkHeader.nTime);
         if ( notaryid >= 0 )
         {

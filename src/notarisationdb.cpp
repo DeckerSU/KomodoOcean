@@ -20,7 +20,8 @@ NotarisationDB::NotarisationDB(size_t nCacheSize, bool fMemory, bool fWipe) : CD
  * @param height the height (to find appropriate notaries)
  * @returns the notarisations found
  */
-NotarisationsInBlock ScanBlockNotarisations(const CBlock &block, int nHeight)
+NotarisationsInBlock ScanBlockNotarisations(const CBlock &block, int nHeight,
+                                           PrevoutScriptCache* prevouts)
 {
     EvalRef eval;
     NotarisationsInBlock vNotarisations;
@@ -40,7 +41,7 @@ NotarisationsInBlock ScanBlockNotarisations(const CBlock &block, int nHeight)
         CrosschainType authority = CrossChain::GetSymbolAuthority(data.symbol);
 
         if (authority == CROSSCHAIN_KOMODO) {
-            if (!eval->CheckNotaryInputs(tx, nHeight, block.nTime))
+            if (!eval->CheckNotaryInputs(tx, nHeight, block.nTime, prevouts))
                 continue;
         } else if (authority == CROSSCHAIN_STAKED) {
             // We need to create auth_STAKED dynamically here based on timestamp
@@ -55,7 +56,7 @@ NotarisationsInBlock ScanBlockNotarisations(const CBlock &block, int nHeight)
               // pass era slection off to notaries_staked.cpp file
               auth_STAKED = Choose_auth_STAKED(staked_era);
             }
-            if (!CrossChain::CheckTxAuthority(tx, auth_STAKED))
+            if (!CrossChain::CheckTxAuthority(tx, auth_STAKED, prevouts))
                 continue;
         }
 

@@ -48,6 +48,7 @@
 #include "main.h"
 #include "metrics.h"
 #include "miner.h"
+#include "pow.h"
 #include "net.h"
 #include "rpc/server.h"
 #include "rpc/register.h"
@@ -402,6 +403,13 @@ std::string HelpMessage(HelpMessageMode mode)
     strUsage += HelpMessageOpt("-datadir=<dir>", _("Specify data directory"));
     strUsage += HelpMessageOpt("-exportdir=<dir>", _("Specify directory to be used when exporting data"));
     strUsage += HelpMessageOpt("-dbcache=<n>", strprintf(_("Set database cache size in megabytes (%d to %d, default: %d)"), nMinDbCache, nMaxDbCache, nDefaultDbCache));
+    strUsage += HelpMessageOpt("-prevoutcache=<n>", _("Cache output scripts for up to <n> transactions during KMD sync, import and reindex with txindex (default: 1024, 0 disables)"));
+    strUsage += HelpMessageOpt("-prevoutcachemb=<n>", _("Estimated memory limit for the prevout script cache in MiB (default: 32, 0 disables)"));
+    strUsage += HelpMessageOpt("-prevoutcacheverify", _("Compare cached scripts with the original lookup and use the original result (default: 0)"));
+    strUsage += HelpMessageOpt("-minerpubkeycache", _("Cache miner public keys for KMD block validation during sync, import and reindex (default: 1)"));
+    strUsage += HelpMessageOpt("-minerpubkeycacheverify", _("Check cached miner keys against disk and use the disk result (default: 0)"));
+    strUsage += HelpMessageOpt("-equihashcache=<n>", _("Cache up to <n> verified Equihash headers during KMD sync, import and reindex (default: 2048, 0 disables)"));
+    strUsage += HelpMessageOpt("-equihashcacheverify", _("Recheck Equihash cache hits with the original validator and use its result (default: 0)"));
     strUsage += HelpMessageOpt("-loadblock=<file>", _("Imports blocks from external blk000??.dat file") + " " + _("on startup"));
     strUsage += HelpMessageOpt("-maxorphantx=<n>", strprintf(_("Keep at most <n> unconnectable transactions in memory (default: %u)"), DEFAULT_MAX_ORPHAN_TRANSACTIONS));
     strUsage += HelpMessageOpt("-mempooltxinputlimit=<n>", _("[DEPRECATED FROM OVERWINTER] Set the maximum number of transparent inputs in a transaction that the mempool will accept (default: 0 = no limit applied)"));
@@ -519,6 +527,7 @@ std::string HelpMessage(HelpMessageMode mode)
     strUsage += HelpMessageOpt("-experimentalfeatures", _("Enable use of experimental features"));
     strUsage += HelpMessageOpt("-help-debug", _("Show all debugging options (usage: --help -help-debug)"));
     strUsage += HelpMessageOpt("-logips", strprintf(_("Include IP addresses in debug output (default: %u)"), 0));
+    strUsage += HelpMessageOpt("-logshieldedroots", _("Append Sprout and Sapling roots to shielded-roots.csv in the data directory on each full node tip change (default: 0)"));
     strUsage += HelpMessageOpt("-logtimestamps", strprintf(_("Prepend debug output with timestamp (default: %u)"), 1));
     if (showDebug)
     {
@@ -645,6 +654,7 @@ struct CImportingNow
     ~CImportingNow() {
         assert(fImporting == true);
         fImporting = false;
+        SetEquihashCacheActive(false);
     }
 };
 

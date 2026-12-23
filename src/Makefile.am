@@ -164,12 +164,14 @@ BITCOIN_CORE_H = \
   key_io.h \
   keystore.h \
   dbwrapper.h \
+  equihashcache.h \
   limitedmap.h \
   main.h \
   memusage.h \
   merkleblock.h \
   metrics.h \
   miner.h \
+  minerpubkeycache.h \
   mruset.h \
   net.h \
   netbase.h \
@@ -179,6 +181,7 @@ BITCOIN_CORE_H = \
   paymentdisclosuredb.h \
   policy/fees.h \
   pow.h \
+  prevoutcache.h \
   prevector.h \
   primitives/block.h \
   primitives/transaction.h \

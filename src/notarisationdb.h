@@ -24,7 +24,8 @@ typedef std::vector<Notarisation> NotarisationsInBlock;
  * @param height the height (to find appropriate notaries)
  * @returns the notarisations found
  */
-NotarisationsInBlock ScanBlockNotarisations(const CBlock &block, int nHeight);
+NotarisationsInBlock ScanBlockNotarisations(const CBlock &block, int nHeight,
+                                           PrevoutScriptCache* prevouts = nullptr);
 /*****
  * Get the notarisations of the block
  * @param blockHash the block to examine

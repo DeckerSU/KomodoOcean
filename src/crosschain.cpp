@@ -15,6 +15,7 @@
 
 #include "cc/eval.h"
 #include "crosschain.h"
+#include "prevoutcache.h"
 #include "importcoin.h"
 #include "main.h"
 #include "merkleblock.h"
@@ -68,23 +69,31 @@ CrosschainType CrossChain::GetSymbolAuthority(const std::string& symbol)
  * @param auth the authority object
  * @returns true on success
  */
-bool CrossChain::CheckTxAuthority(const CTransaction &tx, CrosschainAuthority auth)
+bool CrossChain::CheckTxAuthority(const CTransaction &tx, CrosschainAuthority auth,
+                                  PrevoutScriptCache* prevouts)
 {
     if (tx.vin.size() < auth.requiredSigs) 
         return false;
 
     uint8_t seen[64] = {0};
+    CScript spk;
     for(const CTxIn &txIn : tx.vin) // check each vIn
     {
-        // Get notary pubkey
-        CTransaction tx;
-        uint256 hashBlock;
-        EvalRef eval;
-        if (!eval->GetTxUnconfirmed(txIn.prevout.hash, tx, hashBlock)) 
-            return false;
-        if (tx.vout.size() < txIn.prevout.n) 
-            return false;
-        CScript spk = tx.vout[txIn.prevout.n].scriptPubKey;
+        const auto& out = txIn.prevout;
+        if (prevouts) {
+            if (!prevouts->GetScript(out, spk, [](const uint256& hash, CTransaction& parent, uint256& blockHash) {
+                EvalRef eval;
+                return eval->GetTxUnconfirmed(hash, parent, blockHash);
+            }))
+                return false;
+        } else {
+            CTransaction parent;
+            uint256 hashBlock;
+            EvalRef eval;
+            if (!eval->GetTxUnconfirmed(out.hash, parent, hashBlock) || out.n >= parent.vout.size())
+                return false;
+            spk = parent.vout[out.n].scriptPubKey;
+        }
         if (spk.size() != 35) 
             return false;
         const unsigned char *pk = &spk[0];

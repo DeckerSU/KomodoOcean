@@ -45,7 +45,8 @@ public:
      * @param auth the authority object
      * @returns true on success
      */
-    static bool CheckTxAuthority(const CTransaction &tx, CrosschainAuthority auth);
+    static bool CheckTxAuthority(const CTransaction &tx, CrosschainAuthority auth,
+                                 PrevoutScriptCache* prevouts = nullptr);
 
     /*****
      * @brief get the proof

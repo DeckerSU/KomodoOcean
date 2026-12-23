@@ -38,9 +38,11 @@
 #include "init.h"
 #include "merkleblock.h"
 #include "metrics.h"
+#include "minerpubkeycache.h"
 #include "notarisationdb.h"
 #include "net.h"
 #include "pow.h"
+#include "prevoutcache.h"
 #include "script/interpreter.h"
 #include "txdb.h"
 #include "txmempool.h"
@@ -2415,7 +2417,7 @@ bool ReadBlockFromDisk(int32_t height,CBlock& block, const CDiskBlockPos& pos,bo
     if ( 0 && checkPOW != 0 )
     {
         komodo_block2pubkey33(pubkey33,(CBlock *)&block);
-        if (!(CheckEquihashSolution(&block, Params()) && CheckProofOfWork(block, pubkey33, height, Params().GetConsensus())))
+        if (!(CheckEquihashSolution3(&block, Params()) && CheckProofOfWork(block, pubkey33, height, Params().GetConsensus())))
         {
             int32_t i; for (i=0; i<33; i++)
                 LogPrintf("%02x",pubkey33[i]);
@@ -2452,6 +2454,10 @@ CAmount GetBlockSubsidy(int nHeight, const Consensus::Params& consensusParams)
         return komodo_ac_block_subsidy(nHeight);
     }
 }
+
+// Shared only by KMD block validation while cs_main is held. Neither mining
+// nor block index loading receives a pointer to this cache.
+static std::unique_ptr<MinerPubkeyCache> minerPubkeyCache;
 
 bool IsInitialBlockDownload()
 {
@@ -2494,6 +2500,8 @@ bool IsInitialBlockDownload()
     if (!state)
     {
         LogPrintf("Leaving InitialBlockDownload (latching to false)\n");
+        SetEquihashCacheActive(false);
+        minerPubkeyCache.reset();
         latchToFalse.store(true, std::memory_order_relaxed);
     }
     return state;
@@ -2990,10 +2998,59 @@ static bool ApplyTxInUndo(const CTxInUndo& undo, CCoinsViewCache& view, const CO
 }
 
 
-void ConnectNotarisations(const CBlock &block, int height)
+// Access and lifetime are serialized by cs_main. Other callers of the
+// notary checks (including early validation) keep their original lookups.
+static std::unique_ptr<PrevoutScriptCache> prevoutCache;
+
+// Decide under cs_main so the Equihash validator never needs to take it.
+static void UpdateEquihashCache()
+{
+    AssertLockHeld(cs_main);
+    SetEquihashCacheActive(chainName.isKMD() && (fImporting || fReindex || IsInitialBlockDownload()));
+}
+
+static PrevoutScriptCache* BlockPrevoutCache()
+{
+    AssertLockHeld(cs_main);
+    if (!chainName.isKMD() || !fTxIndex || fPruneMode ||
+        !(fImporting || fReindex || IsInitialBlockDownload())) {
+        prevoutCache.reset();
+        return nullptr;
+    }
+    if (!prevoutCache) {
+        const int64_t count = GetArg("-prevoutcache", 1024);
+        const int64_t mib = GetArg("-prevoutcachemb", 32);
+        if (count <= 0 || mib <= 0 || uint64_t(count) > SIZE_MAX || uint64_t(mib) > (SIZE_MAX >> 20))
+            return nullptr;
+        const bool verify = GetBoolArg("-prevoutcacheverify", false);
+        prevoutCache.reset(new PrevoutScriptCache(count, size_t(mib) << 20, verify));
+        LogPrintf("PrevoutCache enabled: %d transactions, %d MiB, verify=%d\n", count, mib, verify);
+    }
+    return prevoutCache.get();
+}
+
+static MinerPubkeyCache* BlockMinerPubkeys(int height)
+{
+    AssertLockHeld(cs_main);
+    if (!chainName.isKMD() || height <= 34000 || IsSunsettingActive(height, 0) ||
+        fPruneMode || KOMODO_NSPV_SUPERLITE || !(fImporting || fReindex || IsInitialBlockDownload())) {
+        minerPubkeyCache.reset();
+        return nullptr;
+    }
+    if (!minerPubkeyCache) {
+        if (!GetBoolArg("-minerpubkeycache", true))
+            return nullptr;
+        const bool verify = GetBoolArg("-minerpubkeycacheverify", false);
+        minerPubkeyCache.reset(new MinerPubkeyCache(verify));
+        LogPrintf("MinerPubkeyCache enabled: 128 slots, verify=%d\n", verify);
+    }
+    return minerPubkeyCache.get();
+}
+
+void ConnectNotarisations(const CBlock &block, int height, PrevoutScriptCache* prevouts)
 {
     // Record Notarisations
-    NotarisationsInBlock notarisations = ScanBlockNotarisations(block, height);
+    NotarisationsInBlock notarisations = ScanBlockNotarisations(block, height, prevouts);
     if (notarisations.size() > 0) {
         CDBBatch batch = CDBBatch(*pnotarisations);
         batch.Write(block.GetHash(), notarisations);
@@ -3301,6 +3358,27 @@ static int64_t nTimeTotal = 0;
 bool FindBlockPos(int32_t tmpflag,CValidationState &state, CDiskBlockPos &pos, unsigned int nAddSize, unsigned int nHeight, uint64_t nTime, bool fKnown = false);
 bool ReceivedBlockTransactions(const CBlock &block, CValidationState& state, CBlockIndex *pindexNew, const CDiskBlockPos& pos);
 
+// First KMD block whose parent timestamp reached KOMODO_SAPLING_DEADLINE.
+// The historical roots only gate reuse. The branch's view supplies both roots.
+static bool CanReuseKMDShieldedRoots(const CChainParams& params, const CBlockIndex& index,
+                                     const CBlock& block, const uint256& sprout, const uint256& sapling)
+{
+    static constexpr int KMD_SHIELDED_DISABLED_HEIGHT = 1229026;
+    if (!chainName.isKMD() || params.NetworkIDString() != "main" ||
+        index.nHeight < KMD_SHIELDED_DISABLED_HEIGHT || !index.pprev ||
+        index.pprev->nTime < KOMODO_SAPLING_DEADLINE)
+        return false;
+
+    // Last Sprout JoinSplit at 1228997 and last Sapling Output at 1226865.
+    static const uint256 expectedSprout = uint256S("4e43e43d3569c1155cc9340f46b58425e3d86890076739f19298bc66e6a7acf2");
+    static const uint256 expectedSapling = uint256S("1ccce5445c492209c1d6e3e0bf21711e6f4012fddb724073dca473eb34a7d8a2");
+    return sprout == expectedSprout && sapling == expectedSapling &&
+        std::all_of(block.vtx.begin(), block.vtx.end(), [](const CTransaction& tx) {
+            return tx.vjoinsplit.empty() && tx.vShieldedSpend.empty() &&
+                   tx.vShieldedOutput.empty() && tx.valueBalance == 0;
+        });
+}
+
 /*****
  * @brief Apply the effects of this block (with given index) on the UTXO set represented by coins
  * @param block the block to add
@@ -3467,28 +3545,22 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
     std::vector<std::pair<CAddressIndexKey, CAmount> > addressIndex;
     std::vector<std::pair<CAddressUnspentKey, CAddressUnspentValue> > addressUnspentIndex;
     std::vector<std::pair<CSpentIndexKey, CSpentIndexValue> > spentIndex;
-    // Construct the incremental merkle tree at the current
-    // block position,
-    auto old_sprout_tree_root = view.GetBestAnchor(SPROUT);
+    const uint256 old_sprout_tree_root = view.GetBestAnchor(SPROUT);
+    const uint256 old_sapling_tree_root = view.GetBestAnchor(SAPLING);
+    const bool useStoredRoots = CanReuseKMDShieldedRoots(chainparams, *pindex, block,
+                                                        old_sprout_tree_root, old_sapling_tree_root);
     // saving the top anchor in the block index as we go.
     if (!fJustCheck) {
         pindex->hashSproutAnchor = old_sprout_tree_root;
     }
 
     SproutMerkleTree sprout_tree;
-
-    // This should never fail: we should always be able to get the root
-    // that is on the tip of our chain
-    assert(view.GetSproutAnchorAt(old_sprout_tree_root, sprout_tree));
-
-    {
-        // Consistency check: the root of the tree we're given should
-        // match what we asked for.
-        assert(sprout_tree.root() == old_sprout_tree_root);
-    }
-
     SaplingMerkleTree sapling_tree;
-    assert(view.GetSaplingAnchorAt(view.GetBestAnchor(SAPLING), sapling_tree));
+    if (!useStoredRoots) {
+        assert(view.GetSproutAnchorAt(old_sprout_tree_root, sprout_tree));
+        assert(sprout_tree.root() == old_sprout_tree_root);
+        assert(view.GetSaplingAnchorAt(old_sapling_tree_root, sapling_tree));
+    }
 
     // Grab the consensus branch ID for the block's height
     auto consensusBranchId = CurrentEpochBranchId(pindex->nHeight, Params().GetConsensus());
@@ -3636,16 +3708,16 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
         }
         UpdateCoins(tx, view, i == 0 ? undoDummy : blockundo.vtxundo.back(), pindex->nHeight);
 
-        BOOST_FOREACH(const JSDescription &joinsplit, tx.vjoinsplit) {
-            BOOST_FOREACH(const uint256 &note_commitment, joinsplit.commitments) {
-                // Insert the note commitments into our temporary tree.
-
-                sprout_tree.append(note_commitment);
+        if (!useStoredRoots) {
+            BOOST_FOREACH(const JSDescription &joinsplit, tx.vjoinsplit) {
+                BOOST_FOREACH(const uint256 &note_commitment, joinsplit.commitments) {
+                    sprout_tree.append(note_commitment);
+                }
             }
-        }
 
-        BOOST_FOREACH(const OutputDescription &outputDescription, tx.vShieldedOutput) {
-            sapling_tree.append(outputDescription.cm);
+            BOOST_FOREACH(const OutputDescription &outputDescription, tx.vShieldedOutput) {
+                sapling_tree.append(outputDescription.cm);
+            }
         }
 
         for (const auto& out : tx.vout) {
@@ -3667,8 +3739,12 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
     if ( ASSETCHAINS_STAKED != 0 && fCheckPOW && komodo_checkPOW(blockReward+stakeTxValue-notarypaycheque,1,(CBlock *)&block,pindex->nHeight) < 0 ) 
         return state.DoS(100, error("ConnectBlock: ac_staked chain failed slow komodo_checkPOW"),REJECT_INVALID, "failed-slow_checkPOW");
 
-    view.PushAnchor(sprout_tree);
-    view.PushAnchor(sapling_tree);
+    // Skip the costly Sapling root calculation in AbstractPushAnchor
+    // (32 Pedersen hashes) when both commitment trees are unchanged.
+    if (!useStoredRoots) {
+        view.PushAnchor(sprout_tree);
+        view.PushAnchor(sapling_tree);
+    }
     if (!fJustCheck) {
         // Update pindex with the net change in transparent value and the chain's total
         // transparent value.
@@ -3699,14 +3775,16 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
             pindex->nChainTotalBurned = burnedAmountDelta;
         }
 
-        pindex->hashFinalSproutRoot = sprout_tree.root();
+        pindex->hashFinalSproutRoot = useStoredRoots ? old_sprout_tree_root : sprout_tree.root();
     }
     blockundo.old_sprout_tree_root = old_sprout_tree_root;
 
     // If Sapling is active, block.hashFinalSaplingRoot must be the
     // same as the root of the Sapling tree
     if (NetworkUpgradeActive(pindex->nHeight, chainparams.GetConsensus(), Consensus::UPGRADE_SAPLING)) {
-        if (block.hashFinalSaplingRoot != sapling_tree.root()) {
+        // Reuse the anchor to avoid another 32 Pedersen hashes. Always check the header.
+        const uint256 expectedRoot = useStoredRoots ? old_sapling_tree_root : sapling_tree.root();
+        if (block.hashFinalSaplingRoot != expectedRoot) {
             return state.DoS(100,
                          error("ConnectBlock(): block's hashFinalSaplingRoot is incorrect"),
                                REJECT_INVALID, "bad-sapling-root-in-block");
@@ -3790,7 +3868,8 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
         setDirtyBlockIndex.insert(pindex);
     }
 
-    ConnectNotarisations(block, pindex->nHeight); // MoMoM notarisation DB.
+    auto* prevouts = BlockPrevoutCache();
+    ConnectNotarisations(block, pindex->nHeight, prevouts); // MoMoM notarisation DB.
 
     if (fTxIndex)
         if (!pblocktree->WriteTxIndex(vPos))
@@ -3846,7 +3925,9 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
     LogPrint("bench", "    - Callbacks: %.2fms [%.2fs]\n", 0.001 * (nTime4 - nTime3), nTimeCallbacks * 0.000001);
 
     //FlushStateToDisk();
-    komodo_connectblock(false,pindex,*(CBlock *)&block);  // dPoW state update.
+    komodo_connectblock(false, pindex, *(CBlock *)&block, prevouts);  // dPoW state update.
+    if (prevouts && pindex->nHeight % 10000 == 0)
+        prevouts->LogStats(pindex->nHeight);
     if ( ASSETCHAINS_NOTARY_PAY[0] != 0 )
     {
       // Update the notary pay with the latest payment.
@@ -3984,10 +4065,41 @@ void PruneAndFlush() {
     FlushStateToDisk(state, FLUSH_STATE_NONE);
 }
 
+// Record the resulting tip on both connect and disconnect. Before Sapling
+// activation the header field need not match the actual chainstate anchor.
+static void LogShieldedRoots(const CBlockIndex& tip)
+{
+    AssertLockHeld(cs_main);
+    static boost::filesystem::ofstream out;
+    if (!out)
+        return; // A previous I/O error was already reported.
+
+    if (!out.is_open()) {
+        const auto path = GetDataDir() / "shielded-roots.csv";
+        out.open(path, std::ios::app | std::ios::ate);
+        if (!out) {
+            LogPrintf("Cannot open %s for shielded root logging\n", path.string());
+            return;
+        }
+        LogPrintf("Logging shielded roots to %s\n", path.string());
+        if (out.tellp() == 0)
+            out << "height,block_time,block_hash,prev_hash,sprout_root,sapling_root\n";
+    }
+
+    out << tip.nHeight << ',' << tip.GetBlockTime() << ',' << tip.GetBlockHash().GetHex() << ','
+        << (tip.pprev ? tip.pprev->GetBlockHash() : uint256()).GetHex() << ','
+        << pcoinsTip->GetBestAnchor(SPROUT).GetHex() << ','
+        << pcoinsTip->GetBestAnchor(SAPLING).GetHex() << std::endl;
+    if (!out)
+        LogPrintf("Failed to write shielded-roots.csv at height %d, disabling root logging\n", tip.nHeight);
+}
+
 /** Update chainActive and related internal data structures. */
 void static UpdateTip(CBlockIndex *pindexNew) {
     const CChainParams& chainParams = Params();
     chainActive.SetTip(pindexNew);
+    if (KOMODO_NSPV_FULLNODE && GetBoolArg("-logshieldedroots", false))
+        LogShieldedRoots(*pindexNew);
 
     // New best block
     nTimeBestReceived = GetTime();
@@ -4071,6 +4183,9 @@ bool static DisconnectTip(CValidationState &state, bool fBare = false) {
         CCoinsViewCache view(pcoinsTip);
         if (!DisconnectBlock(block, state, pindexDelete, view))
             return error("DisconnectTip(): DisconnectBlock %s failed", pindexDelete->GetBlockHash().ToString());
+        prevoutCache.reset();
+        minerPubkeyCache.reset();
+        SetEquihashCacheActive(false);
         assert(view.Flush());
         DisconnectNotarisations(block);
     }
@@ -4223,6 +4338,7 @@ static int64_t nTimePostConnect = 0;
 bool static ConnectTip(CValidationState &state, CBlockIndex *pindexNew, CBlock *pblock) {
 
     assert(pindexNew->pprev == chainActive.Tip());
+    UpdateEquihashCache();
     // Read block from disk.
     int64_t nTime1 = GetTimeMicros();
     CBlock block;
@@ -4282,6 +4398,8 @@ bool static ConnectTip(CValidationState &state, CBlockIndex *pindexNew, CBlock *
 
     // Update chainActive & related variables.
     UpdateTip(pindexNew);
+    if (minerPubkeyCache && pindexNew->nHeight % 10000 == 0)
+        minerPubkeyCache->LogStats(pindexNew->nHeight);
     if ( KOMODO_NSPV_FULLNODE )
     {
         // Tell wallet about transactions that went from mempool
@@ -5161,7 +5279,7 @@ bool CheckBlockHeader(int32_t *futureblockp,int32_t height,CBlockIndex *pindex, 
     // Check Equihash solution is valid
     if ( fCheckPOW )
     {
-        if ( !CheckEquihashSolution(&blockhdr, Params()) )
+        if ( !CheckEquihashSolution3(&blockhdr, Params()) )
             return state.DoS(100, error("CheckBlockHeader(): Equihash solution invalid"),REJECT_INVALID, "invalid-solution");
     }
     // Check proof of work matches claimed amount
@@ -5203,10 +5321,9 @@ bool CheckBlock(int32_t *futureblockp,int32_t height,CBlockIndex *pindex,const C
         tiptime = (uint32_t)pindex->pprev->nTime;
     if ( fCheckPOW )
     {
-        //if ( !CheckEquihashSolution(&block, Params()) )
-        //    return state.DoS(100, error("CheckBlock: Equihash solution invalid"),REJECT_INVALID, "invalid-solution");
         komodo_block2pubkey33(pubkey33,(CBlock *)&block);
-        if ( !CheckProofOfWork(block,pubkey33,height,Params().GetConsensus()) )
+        if ( !CheckProofOfWork(block, pubkey33, height, Params().GetConsensus(),
+                               pindex ? BlockMinerPubkeys(height) : nullptr) )
         {
             int32_t z; for (z=31; z>=0; z--)
                 LogPrintf("%02x",((uint8_t *)&hash)[z]);
@@ -5791,6 +5908,7 @@ bool ProcessNewBlock(bool from_miner,int32_t height,CValidationState &state, CNo
         LOCK(cs_main);
         if ( chainActive.Tip() != 0 )
             komodo_currentheight_set(chainActive.Tip()->nHeight);
+        UpdateEquihashCache();
         checked = CheckBlock(&futureblock,height!=0?height:komodo_block2height(pblock),0,*pblock, state, verifier,0);
         bool fRequested = MarkBlockAsReceived(hash);
         fRequested |= fForceProcessing;
@@ -6640,6 +6758,9 @@ bool RewindBlockIndex(const CChainParams& params)
 void UnloadBlockIndex()
 {
     LOCK(cs_main);
+    prevoutCache.reset();
+    minerPubkeyCache.reset();
+    SetEquihashCacheActive(false);
     setBlockIndexCandidates.clear();
     chainActive.SetTip(NULL);
     pindexBestInvalid = NULL;
