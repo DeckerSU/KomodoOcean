@@ -11,6 +11,7 @@ komodo_test_SOURCES = \
     test-komodo/test_eval_notarisation.cpp \
     test-komodo/test_prevoutcache.cpp \
     test-komodo/test_minerpubkeycache.cpp \
+    test-komodo/test_shielded_roots.cpp \
     test-komodo/test_parse_notarisation.cpp \
     test-komodo/test_buffered_file.cpp \
     test-komodo/test_sha256_crypto.cpp \

@@ -3358,6 +3358,27 @@ static int64_t nTimeTotal = 0;
 bool FindBlockPos(int32_t tmpflag,CValidationState &state, CDiskBlockPos &pos, unsigned int nAddSize, unsigned int nHeight, uint64_t nTime, bool fKnown = false);
 bool ReceivedBlockTransactions(const CBlock &block, CValidationState& state, CBlockIndex *pindexNew, const CDiskBlockPos& pos);
 
+// First KMD block whose parent timestamp reached KOMODO_SAPLING_DEADLINE.
+// The historical roots only gate reuse. The branch's view supplies both roots.
+static bool CanReuseKMDShieldedRoots(const CChainParams& params, const CBlockIndex& index,
+                                     const CBlock& block, const uint256& sprout, const uint256& sapling)
+{
+    static constexpr int KMD_SHIELDED_DISABLED_HEIGHT = 1229026;
+    if (!chainName.isKMD() || params.NetworkIDString() != "main" ||
+        index.nHeight < KMD_SHIELDED_DISABLED_HEIGHT || !index.pprev ||
+        index.pprev->nTime < KOMODO_SAPLING_DEADLINE)
+        return false;
+
+    // Last Sprout JoinSplit at 1228997 and last Sapling Output at 1226865.
+    static const uint256 expectedSprout = uint256S("4e43e43d3569c1155cc9340f46b58425e3d86890076739f19298bc66e6a7acf2");
+    static const uint256 expectedSapling = uint256S("1ccce5445c492209c1d6e3e0bf21711e6f4012fddb724073dca473eb34a7d8a2");
+    return sprout == expectedSprout && sapling == expectedSapling &&
+        std::all_of(block.vtx.begin(), block.vtx.end(), [](const CTransaction& tx) {
+            return tx.vjoinsplit.empty() && tx.vShieldedSpend.empty() &&
+                   tx.vShieldedOutput.empty() && tx.valueBalance == 0;
+        });
+}
+
 /*****
  * @brief Apply the effects of this block (with given index) on the UTXO set represented by coins
  * @param block the block to add
@@ -3524,28 +3545,22 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
     std::vector<std::pair<CAddressIndexKey, CAmount> > addressIndex;
     std::vector<std::pair<CAddressUnspentKey, CAddressUnspentValue> > addressUnspentIndex;
     std::vector<std::pair<CSpentIndexKey, CSpentIndexValue> > spentIndex;
-    // Construct the incremental merkle tree at the current
-    // block position,
-    auto old_sprout_tree_root = view.GetBestAnchor(SPROUT);
+    const uint256 old_sprout_tree_root = view.GetBestAnchor(SPROUT);
+    const uint256 old_sapling_tree_root = view.GetBestAnchor(SAPLING);
+    const bool useStoredRoots = CanReuseKMDShieldedRoots(chainparams, *pindex, block,
+                                                        old_sprout_tree_root, old_sapling_tree_root);
     // saving the top anchor in the block index as we go.
     if (!fJustCheck) {
         pindex->hashSproutAnchor = old_sprout_tree_root;
     }
 
     SproutMerkleTree sprout_tree;
-
-    // This should never fail: we should always be able to get the root
-    // that is on the tip of our chain
-    assert(view.GetSproutAnchorAt(old_sprout_tree_root, sprout_tree));
-
-    {
-        // Consistency check: the root of the tree we're given should
-        // match what we asked for.
-        assert(sprout_tree.root() == old_sprout_tree_root);
-    }
-
     SaplingMerkleTree sapling_tree;
-    assert(view.GetSaplingAnchorAt(view.GetBestAnchor(SAPLING), sapling_tree));
+    if (!useStoredRoots) {
+        assert(view.GetSproutAnchorAt(old_sprout_tree_root, sprout_tree));
+        assert(sprout_tree.root() == old_sprout_tree_root);
+        assert(view.GetSaplingAnchorAt(old_sapling_tree_root, sapling_tree));
+    }
 
     // Grab the consensus branch ID for the block's height
     auto consensusBranchId = CurrentEpochBranchId(pindex->nHeight, Params().GetConsensus());
@@ -3693,16 +3708,16 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
         }
         UpdateCoins(tx, view, i == 0 ? undoDummy : blockundo.vtxundo.back(), pindex->nHeight);
 
-        BOOST_FOREACH(const JSDescription &joinsplit, tx.vjoinsplit) {
-            BOOST_FOREACH(const uint256 &note_commitment, joinsplit.commitments) {
-                // Insert the note commitments into our temporary tree.
-
-                sprout_tree.append(note_commitment);
+        if (!useStoredRoots) {
+            BOOST_FOREACH(const JSDescription &joinsplit, tx.vjoinsplit) {
+                BOOST_FOREACH(const uint256 &note_commitment, joinsplit.commitments) {
+                    sprout_tree.append(note_commitment);
+                }
             }
-        }
 
-        BOOST_FOREACH(const OutputDescription &outputDescription, tx.vShieldedOutput) {
-            sapling_tree.append(outputDescription.cm);
+            BOOST_FOREACH(const OutputDescription &outputDescription, tx.vShieldedOutput) {
+                sapling_tree.append(outputDescription.cm);
+            }
         }
 
         for (const auto& out : tx.vout) {
@@ -3724,8 +3739,12 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
     if ( ASSETCHAINS_STAKED != 0 && fCheckPOW && komodo_checkPOW(blockReward+stakeTxValue-notarypaycheque,1,(CBlock *)&block,pindex->nHeight) < 0 ) 
         return state.DoS(100, error("ConnectBlock: ac_staked chain failed slow komodo_checkPOW"),REJECT_INVALID, "failed-slow_checkPOW");
 
-    view.PushAnchor(sprout_tree);
-    view.PushAnchor(sapling_tree);
+    // Skip the costly Sapling root calculation in AbstractPushAnchor
+    // (32 Pedersen hashes) when both commitment trees are unchanged.
+    if (!useStoredRoots) {
+        view.PushAnchor(sprout_tree);
+        view.PushAnchor(sapling_tree);
+    }
     if (!fJustCheck) {
         // Update pindex with the net change in transparent value and the chain's total
         // transparent value.
@@ -3756,14 +3775,16 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
             pindex->nChainTotalBurned = burnedAmountDelta;
         }
 
-        pindex->hashFinalSproutRoot = sprout_tree.root();
+        pindex->hashFinalSproutRoot = useStoredRoots ? old_sprout_tree_root : sprout_tree.root();
     }
     blockundo.old_sprout_tree_root = old_sprout_tree_root;
 
     // If Sapling is active, block.hashFinalSaplingRoot must be the
     // same as the root of the Sapling tree
     if (NetworkUpgradeActive(pindex->nHeight, chainparams.GetConsensus(), Consensus::UPGRADE_SAPLING)) {
-        if (block.hashFinalSaplingRoot != sapling_tree.root()) {
+        // Reuse the anchor to avoid another 32 Pedersen hashes. Always check the header.
+        const uint256 expectedRoot = useStoredRoots ? old_sapling_tree_root : sapling_tree.root();
+        if (block.hashFinalSaplingRoot != expectedRoot) {
             return state.DoS(100,
                          error("ConnectBlock(): block's hashFinalSaplingRoot is incorrect"),
                                REJECT_INVALID, "bad-sapling-root-in-block");
