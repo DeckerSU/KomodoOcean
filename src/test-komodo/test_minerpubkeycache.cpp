@@ -70,6 +70,14 @@ protected:
     {
         return CScript() << std::vector<uint8_t>(prefix == 4 ? 65 : 33, prefix) << OP_CHECKSIG;
     }
+
+    CScript KeyHash()
+    {
+        return CScript() << OP_DUP << OP_HASH160 << std::vector<uint8_t>(20, 7)
+                         << OP_EQUALVERIFY << OP_CHECKSIG;
+    }
+
+    void CheckEligibility(const CScript& script, uint8_t expectedPrefix);
 };
 
 TEST_F(MinerPubkeyCacheTest, WindowAndOverwrite)
@@ -117,10 +125,10 @@ TEST_F(MinerPubkeyCacheTest, SameHeightForkAndMissingBlock)
     EXPECT_EQ(0u, cache.Size());
 }
 
-TEST_F(MinerPubkeyCacheTest, EligibilityUsesActiveAncestorsAndMatchesUncachedPath)
+void MinerPubkeyCacheTest::CheckEligibility(const CScript& script, uint8_t expectedPrefix)
 {
     LOCK(cs_main);
-    WriteCoinbase(Key(2));
+    WriteCoinbase(script);
     CChain saved;
     std::swap(saved, chainActive);
     chainActive.SetTip(&index);
@@ -132,6 +140,8 @@ TEST_F(MinerPubkeyCacheTest, EligibilityUsesActiveAncestorsAndMatchesUncachedPat
         int32_t flag;
         Window(int height, MinerPubkeyCache* keysCache)
         {
+            // A cached P2PKH result must overwrite the caller's previous key.
+            memset(keys[1], 42, sizeof(keys[1]));
             flag = komodo_eligiblenotary(keys, mids, times, &count, height, keysCache);
         }
     };
@@ -143,7 +153,7 @@ TEST_F(MinerPubkeyCacheTest, EligibilityUsesActiveAncestorsAndMatchesUncachedPat
     EXPECT_EQ(1u, cache.Misses());
     EXPECT_EQ(1u, cache.Hits());
     EXPECT_EQ(0, warm.keys[0][0]);
-    EXPECT_EQ(2, warm.keys[1][0]);
+    EXPECT_EQ(expectedPrefix, warm.keys[1][0]);
     for (auto window : {&cold, &warm}) {
         EXPECT_EQ(original.flag, window->flag);
         EXPECT_EQ(original.count, window->count);
@@ -153,7 +163,66 @@ TEST_F(MinerPubkeyCacheTest, EligibilityUsesActiveAncestorsAndMatchesUncachedPat
     }
 }
 
-TEST_F(MinerPubkeyCacheTest, PreservesNonP2PKAndUncompressedResults)
+TEST_F(MinerPubkeyCacheTest, EligibilityUsesActiveAncestorsAndMatchesUncachedPath)
+{
+    CheckEligibility(Key(2), 2);
+}
+
+TEST_F(MinerPubkeyCacheTest, P2PKHEligibilityMatchesUncachedPath)
+{
+    CheckEligibility(KeyHash(), 0);
+}
+
+TEST_F(MinerPubkeyCacheTest, P2PKHReusesExactResultWithoutReloading)
+{
+    LOCK(cs_main);
+    WriteCoinbase(KeyHash());
+    result.fill(42);
+    ASSERT_TRUE(cache.Get(&index, scratch, result.data()));
+    ASSERT_EQ(1u, cache.Size());
+    std::array<uint8_t, 33> original;
+    original.fill(42);
+    EXPECT_FALSE(komodo_block2pubkey33(original.data(), &scratch));
+    EXPECT_EQ(original, result);
+    EXPECT_TRUE(std::all_of(original.begin(), original.end(), [](uint8_t b) { return b == 0; }));
+
+    scratch.SetNull();
+    result.fill(42);
+    ASSERT_TRUE(cache.Get(&index, scratch, result.data()));
+    EXPECT_TRUE(scratch.vtx.empty());
+    EXPECT_EQ(original, result);
+    EXPECT_EQ(1u, cache.Hits());
+    EXPECT_EQ(1u, cache.Misses());
+
+    // A competing block at the same height can have a real miner key.
+    WriteCoinbase(Key(3));
+    ASSERT_TRUE(cache.Get(&index, scratch, result.data()));
+    EXPECT_EQ(3, result[0]);
+    EXPECT_EQ(2u, cache.Misses());
+}
+
+TEST_F(MinerPubkeyCacheTest, P2PKHVerificationRequiresCacheableDiskResult)
+{
+    LOCK(cs_main);
+    MinerPubkeyCache checked(true);
+    WriteCoinbase(KeyHash());
+    ASSERT_TRUE(checked.Get(&index, scratch, result.data()));
+    scratch.SetNull();
+    ASSERT_TRUE(checked.Get(&index, scratch, result.data()));
+    EXPECT_FALSE(scratch.vtx.empty());
+    EXPECT_EQ(1u, checked.Hits());
+    EXPECT_EQ(0u, checked.Mismatches());
+
+    // P2SH also produces zero bytes but must never qualify as a P2PKH hit.
+    WriteCoinbase(CScript() << OP_HASH160 << std::vector<uint8_t>(20, 7) << OP_EQUAL, false);
+    ASSERT_TRUE(checked.Get(&index, scratch, result.data()));
+    EXPECT_EQ(1u, checked.Mismatches());
+    EXPECT_EQ(0u, checked.Size());
+    ASSERT_TRUE(checked.Get(&index, scratch, result.data()));
+    EXPECT_EQ(0u, checked.Size());
+}
+
+TEST_F(MinerPubkeyCacheTest, PreservesNonstandardAndUncompressedResults)
 {
     LOCK(cs_main);
     WriteCoinbase(CScript() << OP_1);

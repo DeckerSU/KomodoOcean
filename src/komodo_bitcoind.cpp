@@ -951,19 +951,25 @@ bool MinerPubkeyCache::Get(CBlockIndex* index, CBlock& scratch, uint8_t* pubkey)
     const bool loaded = komodo_blockload(scratch, index) == 0 && !scratch.vtx.empty();
     const bool extracted = loaded && komodo_block2pubkey33(pubkey, &scratch);
     const bool wrongBlock = loaded && scratch.GetHash() != hash;
+    // A P2PKH coinbase loads successfully but exposes no miner pubkey.
+    // Cache the extractor's 33 zero bytes, including in verification mode.
+    // Other extraction failures (e.g. an empty vout) still bypass the cache.
+    const bool cacheable = extracted ||
+        (loaded && scratch.vtx[0].IsCoinBase() && !scratch.vtx[0].vout.empty() &&
+         scratch.vtx[0].vout[0].scriptPubKey.IsPayToPublicKeyHash());
     if (!loaded)
         ++readErrors;
-    else if (!extracted || wrongBlock)
+    else if (!cacheable || wrongBlock)
         ++bypasses;
 
-    if (wrongBlock || (hit && (!extracted || !std::equal(entry.key.begin(), entry.key.end(), pubkey)))) {
+    if (wrongBlock || (hit && (!cacheable || !std::equal(entry.key.begin(), entry.key.end(), pubkey)))) {
         ++mismatches;
         LogPrintf("MinerPubkeyCache mismatch height=%d hash=%s loaded=%d extracted=%d wrongblock=%d "
                   "cached=%s original=%s, clearing cache\n",
                   height, hash.GetHex(), loaded, extracted, wrongBlock,
                   hit ? HexStr(entry.key) : "-", loaded ? HexStr(pubkey, pubkey + 33) : "-");
         Clear();
-    } else if (!hit && extracted) {
+    } else if (!hit && cacheable) {
         if (entry.height == -1)
             ++used;
         else
