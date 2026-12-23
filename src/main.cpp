@@ -2417,7 +2417,7 @@ bool ReadBlockFromDisk(int32_t height,CBlock& block, const CDiskBlockPos& pos,bo
     if ( 0 && checkPOW != 0 )
     {
         komodo_block2pubkey33(pubkey33,(CBlock *)&block);
-        if (!(CheckEquihashSolution(&block, Params()) && CheckProofOfWork(block, pubkey33, height, Params().GetConsensus())))
+        if (!(CheckEquihashSolution3(&block, Params()) && CheckProofOfWork(block, pubkey33, height, Params().GetConsensus())))
         {
             int32_t i; for (i=0; i<33; i++)
                 LogPrintf("%02x",pubkey33[i]);
@@ -2500,6 +2500,7 @@ bool IsInitialBlockDownload()
     if (!state)
     {
         LogPrintf("Leaving InitialBlockDownload (latching to false)\n");
+        SetEquihashCacheActive(false);
         minerPubkeyCache.reset();
         latchToFalse.store(true, std::memory_order_relaxed);
     }
@@ -3000,6 +3001,13 @@ static bool ApplyTxInUndo(const CTxInUndo& undo, CCoinsViewCache& view, const CO
 // Access and lifetime are serialized by cs_main. Other callers of the
 // notary checks (including early validation) keep their original lookups.
 static std::unique_ptr<PrevoutScriptCache> prevoutCache;
+
+// Decide under cs_main so the Equihash validator never needs to take it.
+static void UpdateEquihashCache()
+{
+    AssertLockHeld(cs_main);
+    SetEquihashCacheActive(chainName.isKMD() && (fImporting || fReindex || IsInitialBlockDownload()));
+}
 
 static PrevoutScriptCache* BlockPrevoutCache()
 {
@@ -4156,6 +4164,7 @@ bool static DisconnectTip(CValidationState &state, bool fBare = false) {
             return error("DisconnectTip(): DisconnectBlock %s failed", pindexDelete->GetBlockHash().ToString());
         prevoutCache.reset();
         minerPubkeyCache.reset();
+        SetEquihashCacheActive(false);
         assert(view.Flush());
         DisconnectNotarisations(block);
     }
@@ -4308,6 +4317,7 @@ static int64_t nTimePostConnect = 0;
 bool static ConnectTip(CValidationState &state, CBlockIndex *pindexNew, CBlock *pblock) {
 
     assert(pindexNew->pprev == chainActive.Tip());
+    UpdateEquihashCache();
     // Read block from disk.
     int64_t nTime1 = GetTimeMicros();
     CBlock block;
@@ -5248,7 +5258,7 @@ bool CheckBlockHeader(int32_t *futureblockp,int32_t height,CBlockIndex *pindex, 
     // Check Equihash solution is valid
     if ( fCheckPOW )
     {
-        if ( !CheckEquihashSolution(&blockhdr, Params()) )
+        if ( !CheckEquihashSolution3(&blockhdr, Params()) )
             return state.DoS(100, error("CheckBlockHeader(): Equihash solution invalid"),REJECT_INVALID, "invalid-solution");
     }
     // Check proof of work matches claimed amount
@@ -5290,8 +5300,6 @@ bool CheckBlock(int32_t *futureblockp,int32_t height,CBlockIndex *pindex,const C
         tiptime = (uint32_t)pindex->pprev->nTime;
     if ( fCheckPOW )
     {
-        //if ( !CheckEquihashSolution(&block, Params()) )
-        //    return state.DoS(100, error("CheckBlock: Equihash solution invalid"),REJECT_INVALID, "invalid-solution");
         komodo_block2pubkey33(pubkey33,(CBlock *)&block);
         if ( !CheckProofOfWork(block, pubkey33, height, Params().GetConsensus(),
                                pindex ? BlockMinerPubkeys(height) : nullptr) )
@@ -5879,6 +5887,7 @@ bool ProcessNewBlock(bool from_miner,int32_t height,CValidationState &state, CNo
         LOCK(cs_main);
         if ( chainActive.Tip() != 0 )
             komodo_currentheight_set(chainActive.Tip()->nHeight);
+        UpdateEquihashCache();
         checked = CheckBlock(&futureblock,height!=0?height:komodo_block2height(pblock),0,*pblock, state, verifier,0);
         bool fRequested = MarkBlockAsReceived(hash);
         fRequested |= fForceProcessing;
@@ -6730,6 +6739,7 @@ void UnloadBlockIndex()
     LOCK(cs_main);
     prevoutCache.reset();
     minerPubkeyCache.reset();
+    SetEquihashCacheActive(false);
     setBlockIndexCandidates.clear();
     chainActive.SetTip(NULL);
     pindexBestInvalid = NULL;

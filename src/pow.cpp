@@ -25,6 +25,7 @@
 #include "chain.h"
 #include "chainparams.h"
 #include "crypto/equihash.h"
+#include "equihashcache.h"
 #include "primitives/block.h"
 #include "streams.h"
 #include "uint256.h"
@@ -597,6 +598,32 @@ bool CheckEquihashSolution(const CBlockHeader *pblock, const CChainParams& param
         return error("CheckEquihashSolution(): invalid solution");
 
     return true;
+}
+
+static EquihashCache& GetEquihashCache()
+{
+    static const int64_t limit = GetArg("-equihashcache", 2048);
+    static EquihashCache cache(limit > 0 && uint64_t(limit) <= SIZE_MAX ? size_t(limit) : 0,
+                               GetBoolArg("-equihashcacheverify", false));
+    return cache;
+}
+
+void SetEquihashCacheActive(bool active)
+{
+    GetEquihashCache().SetActive(active);
+}
+
+bool CheckEquihashSolution3(const CBlockHeader* pblock, const CChainParams& params)
+{
+    // Only cache checks using the active KMD consensus parameters. Explicit
+    // parameter copies (e.g. benchmark_verify_equihash) always run the validator.
+    const auto validate = [&] { return CheckEquihashSolution(pblock, params); };
+    if (!chainName.isKMD() || &params != &Params() || params.NetworkIDString() != "main" ||
+        ASSETCHAINS_ALGO != ASSETCHAINS_EQUIHASH || ASSETCHAINS_NK[0] != 0 || ASSETCHAINS_NK[1] != 0 ||
+        params.EquihashN() != 200 || params.EquihashK() != 9)
+        return validate();
+
+    return GetEquihashCache().Check(*pblock, validate);
 }
 
 int32_t komodo_chosennotary(int32_t *notaryidp,int32_t height,uint8_t *pubkey33,uint32_t timestamp);

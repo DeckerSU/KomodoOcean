@@ -40,6 +40,8 @@ unsigned int CalculateNextWorkRequired(arith_uint256 bnAvg,
 
 /** Check whether the Equihash solution in a block header is valid */
 bool CheckEquihashSolution(const CBlockHeader *pblock, const CChainParams&);
+bool CheckEquihashSolution3(const CBlockHeader *pblock, const CChainParams&);
+void SetEquihashCacheActive(bool active);
 
 /**
  * @brief Check if given notaryid is allowed to mine a mindiff block in case of GAP

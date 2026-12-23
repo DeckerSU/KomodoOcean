@@ -164,6 +164,7 @@ BITCOIN_CORE_H = \
   key_io.h \
   keystore.h \
   dbwrapper.h \
+  equihashcache.h \
   limitedmap.h \
   main.h \
   memusage.h \
